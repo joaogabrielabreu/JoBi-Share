@@ -211,8 +211,13 @@ export class HostSession {
     e.qrBtn.disabled = !link;
     let hint = '';
     if (kind.id === 'public') {
+      let route;
+      if (cfg.relayOnly && local) route = 'O vídeo passa, cifrado, pelo servidor de retransmissão (TURN), sem revelar o seu IP. Ele nunca passa por este servidor.';
+      else if (cfg.turn?.enabled && local) route = `O vídeo vai direto entre vocês, sem passar por este servidor. Se as redes não permitirem, ele passa cifrado pelo servidor de retransmissão (TURN ${cfg.turn.label}).`;
+      else if (local) route = 'O vídeo vai direto entre vocês, sem passar por este servidor. Sem um servidor TURN configurado, redes restritivas (CGNAT, 4G) podem não conectar.';
+      else route = 'O vídeo vai direto entre vocês, sem passar por este servidor.';
       hint = link
-        ? 'Funciona de qualquer lugar. O vídeo continua indo direto entre vocês, sem passar pelo servidor.'
+        ? `Funciona de qualquer lugar. ${route}`
         : 'Criando um link seguro (https) para a internet… leva alguns segundos.';
     } else if (kind.id === 'lan') {
       hint = 'Para celulares e PCs conectados na mesma rede Wi-Fi/cabo que este computador.';
@@ -421,6 +426,7 @@ export class HostSession {
       .on('resumed', () => this.setServerOnline(true))
       .on('resume-failed', () => this.onResumeFailed())
       .on('join-request', (m) => this.onJoinRequest(m))
+      .on('peer-rtc', (m) => this.onPeerRtc(m))
       .on('peer-left', (m) => this.onPeerLeft(m))
       .on('signal', (m) => this.onSignal(m))
       .on('error', (m) => toast(SERVER_ERRORS[m.code] || 'Erro no servidor.', { kind: 'danger' }))
@@ -544,13 +550,26 @@ export class HostSession {
     }
   }
 
+  // Configuração ICE desta conexão (STUN + credenciais TURN), enviada pelo servidor ao aceitar.
+  // Chega antes da oferta do espectador, que só sai depois do nosso "hello".
+  onPeerRtc({ peerId, rtc }) {
+    const ctx = this.peers.get(peerId);
+    if (ctx && rtc && Array.isArray(rtc.iceServers)) ctx.rtc = rtc;
+  }
+
   onPeerLeft({ peerId }) {
     if (this.removeRequest(peerId)) return;
     const ctx = this.peers.get(peerId);
     if (!ctx) return;
     // A conexão P2P não depende do servidor: se já está de pé, continua.
     if (ctx.pc?.connectionState === 'connected') ctx.sigGone = true;
-    else this.removePeer(peerId, { reason: `${ctx.name} saiu.` });
+    else this.removePeer(peerId, { reason: ctx.noRoute || ctx.state === 'failed' ? this.failReason(ctx) : `${ctx.name} saiu.` });
+  }
+
+  failReason(ctx) {
+    if (ctx.everConnected) return `Conexão com ${ctx.name} perdida.`;
+    if (ctx.rtc?.turn) return `Não foi possível conectar com ${ctx.name}, nem direto nem pelo TURN.`;
+    return `Não foi possível conectar com ${ctx.name}: as redes não permitem conexão direta e não há servidor TURN configurado (veja o README).`;
   }
 
   // ------------------------------------------------------------ WebRTC --
@@ -572,6 +591,8 @@ export class HostSession {
     } else if (data.kind === 'ice' && data.candidate) {
       if (ctx.pc?.remoteDescription) ctx.pc.addIceCandidate(data.candidate).catch(() => {});
       else ctx.pendingIce.push(data.candidate);
+    } else if (data.kind === 'bye' && data.reason === 'no-route') {
+      ctx.noRoute = true; // o espectador desistiu por falta de rota; o "peer-left" vem em seguida
     }
   }
 
@@ -619,8 +640,10 @@ export class HostSession {
   }
 
   createPc(ctx) {
+    const rtc = ctx.rtc || { iceServers: this.config.iceServers, iceTransportPolicy: 'all', turn: false };
     const pc = new RTCPeerConnection({
-      iceServers: this.config.iceServers,
+      iceServers: rtc.iceServers,
+      iceTransportPolicy: rtc.iceTransportPolicy === 'relay' ? 'relay' : 'all',
       certificates: [ctx.cert],
       bundlePolicy: 'max-bundle',
     });
@@ -637,11 +660,12 @@ export class HostSession {
     const s = ctx.pc.connectionState;
     ctx.state = s;
     clearTimeout(ctx.failTimer);
+    if (s === 'connected') ctx.everConnected = true;
     if (s === 'failed' || s === 'disconnected') {
       // O espectador tenta reiniciar o ICE; se não voltar, remove.
       ctx.failTimer = setTimeout(() => {
         if (this.peers.get(ctx.id) === ctx && ctx.pc.connectionState !== 'connected') {
-          this.removePeer(ctx.id, { kick: true, reason: `Conexão com ${ctx.name} perdida.` });
+          this.removePeer(ctx.id, { kick: true, reason: this.failReason(ctx) });
         }
       }, s === 'failed' ? 20_000 : 30_000);
     } else if (s === 'closed') {
@@ -818,7 +842,7 @@ export class HostSession {
       connecting: ['Conectando…', 'wait'],
       connected: [`Conectado · ${s.route || 'P2P'}${s.rtt != null ? ` · ${fmtMs(s.rtt)}` : ''}`, 'ok'],
       disconnected: ['Instável — tentando reconectar…', 'warn'],
-      failed: ['Falha na rota — tentando outra…', 'bad'],
+      failed: [ctx.rtc?.turn ? 'Falha na rota, tentando de novo…' : 'Sem rota direta (e sem TURN), tentando de novo…', 'bad'],
     };
     const [label, tone] = states[ctx.state] || [ctx.state, 'wait'];
     f.status.textContent = label;

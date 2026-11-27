@@ -45,7 +45,10 @@ function common(report) {
     const local = report.get(pair.localCandidateId);
     const remote = report.get(pair.remoteCandidateId);
     out.relayed = local?.candidateType === 'relay' || remote?.candidateType === 'relay';
-    out.route = out.relayed ? 'Relay (TURN)' : 'Direta (P2P)';
+    const via = local?.candidateType === 'relay' && local.relayProtocol && local.relayProtocol !== 'udp'
+      ? `/${local.relayProtocol.toUpperCase()}`
+      : '';
+    out.route = out.relayed ? `Relay (TURN${via})` : 'Direta (P2P)';
     out.rtt = pair.currentRoundTripTime;
     out.availableOut = pair.availableOutgoingBitrate;
     out.protocol = local?.protocol;
@@ -57,6 +60,30 @@ const rate = (cur, prev, key, tsKey = 'statsTs') =>
   prev && cur[key] != null && prev[key] != null && cur[tsKey] > prev[tsKey]
     ? ((cur[key] - prev[key]) * 8) / ((cur[tsKey] - prev[tsKey]) / 1000)
     : null;
+
+// Que tipos de rota cada lado conseguiu oferecer. Explica uma falha de conexão:
+// host = rede local, srflx = endereço público (STUN), relay = servidor TURN.
+export async function iceSummary(pc) {
+  const out = { local: new Set(), remote: new Set(), pairs: 0 };
+  try {
+    (await pc.getStats()).forEach((s) => {
+      if (s.type === 'local-candidate') out.local.add(s.candidateType);
+      else if (s.type === 'remote-candidate') out.remote.add(s.candidateType);
+      else if (s.type === 'candidate-pair') out.pairs++;
+    });
+  } catch {}
+  return out;
+}
+
+export function explainIceFailure(summary, hasTurn) {
+  if (!hasTurn) {
+    return 'As redes de vocês não permitem conexão direta (NAT restritivo, CGNAT ou rede móvel) e quem transmite não tem um servidor TURN configurado para retransmitir o vídeo. Com um TURN no config.json (veja o README), a conexão passa por ele nesses casos.';
+  }
+  if (!summary.local.has('relay') && !summary.remote.has('relay')) {
+    return 'A conexão direta não foi possível e o servidor TURN não respondeu. A rede pode estar bloqueando o TURN ou as credenciais não valem mais. Tente de novo; se continuar, quem transmite pode rodar o diagnóstico de rede (server.py --check).';
+  }
+  return 'Nem a rota direta nem a retransmissão pelo TURN funcionaram. Tente de novo; se continuar, quem transmite pode rodar o diagnóstico de rede (server.py --check).';
+}
 
 export async function readSenderStats(pc, prev) {
   const report = await pc.getStats();

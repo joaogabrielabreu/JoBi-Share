@@ -3,14 +3,16 @@
 
 O servidor apenas apresenta os dois lados um ao outro. O vídeo e o áudio
 trafegam direto entre os navegadores (WebRTC, DTLS-SRTP) e o servidor
-nunca tem acesso ao conteúdo. Mesmo que o servidor fosse malicioso, a
-verificação por código (commit + SAS) feita no navegador detectaria a
-interceptação.
+nunca tem acesso ao conteúdo. Quando as redes não permitem a rota direta,
+o navegador usa um servidor TURN (turn.py), que só repassa pacotes já
+cifrados. Mesmo que o servidor ou o TURN fossem maliciosos, a verificação
+por código (commit + SAS) feita no navegador detectaria a interceptação.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import logging
 import mimetypes
@@ -29,6 +31,8 @@ from pathlib import Path
 import segno
 from aiohttp import WSMsgType, web
 
+from turn import StaticTurn, TurnConfigError, TurnService, has_turn, normalize_servers, provider_from_config
+
 ROOT = Path(__file__).resolve().parent
 PUBLIC = ROOT / "public"
 BIN = ROOT / "bin"
@@ -41,10 +45,14 @@ MAX_PENDING_PER_ROOM = 20
 HOST_GRACE_SECONDS = 90
 MAX_NAME = 32
 
+# STUN é público e sem credenciais: descobre o endereço externo de cada lado.
 DEFAULT_ICE = [
     {"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]},
     {"urls": "stun:stun.cloudflare.com:3478"},
 ]
+
+# Cabeçalhos que a Cloudflare acrescenta em toda requisição que chega pelo túnel.
+TUNNEL_HEADERS = ("Cf-Connecting-Ip", "Cf-Ray", "Cdn-Loop")
 
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -80,15 +88,19 @@ class Room:
     secret: str
     host: web.WebSocketResponse | None
     host_name: str
+    # Sala aberta neste PC (ou na rede local), não por alguém de fora pelo túnel.
+    # Só salas locais recebem credenciais TURN: elas custam banda do dono do PC.
+    local: bool = False
     viewers: dict[str, Viewer] = field(default_factory=dict)
     expiry: asyncio.TimerHandle | None = None
 
 
 class Conn:
-    __slots__ = ("ws", "role", "room", "viewer")
+    __slots__ = ("ws", "local", "role", "room", "viewer")
 
-    def __init__(self, ws: web.WebSocketResponse):
+    def __init__(self, ws: web.WebSocketResponse, local: bool):
         self.ws = ws
+        self.local = local
         self.role: str | None = None
         self.room: Room | None = None
         self.viewer: Viewer | None = None
@@ -117,8 +129,21 @@ def normalize_code(value) -> str:
 
 
 class Hub:
-    def __init__(self) -> None:
+    def __init__(self, public_ice: list, turn: TurnService, force_relay: bool = False) -> None:
         self.rooms: dict[str, Room] = {}
+        self.public_ice = public_ice
+        self.turn = turn
+        self.force_relay = force_relay
+
+    async def rtc_for(self, room: Room, tag: str) -> dict:
+        """Configuração ICE de uma conexão: STUN público + TURN (só em sala local)."""
+        turn = await self.turn.ice_servers(f"jobi-{tag}") if room.local and self.turn.enabled else []
+        relay = self.force_relay and bool(turn)
+        return {
+            "iceServers": [*self.public_ice, *turn],
+            "iceTransportPolicy": "relay" if relay else "all",
+            "turn": bool(turn),
+        }
 
     def _new_code(self) -> str:
         while True:
@@ -146,10 +171,11 @@ class Hub:
             secret=secrets.token_urlsafe(24),
             host=conn.ws,
             host_name=clean_name(msg.get("name"), "Anfitrião"),
+            local=conn.local,
         )
         self.rooms[room.code] = room
         conn.role, conn.room = "host", room
-        log.info("sala %s criada", room.code)
+        log.info("sala %s criada%s", room.code, "" if room.local else " (pelo link público)")
         await send(conn.ws, {"type": "created", "code": room.code, "secret": room.secret})
 
     async def on_resume(self, conn: Conn, msg: dict) -> None:
@@ -168,6 +194,7 @@ class Hub:
             room.expiry = None
         old = room.host
         room.host = conn.ws
+        room.local = conn.local
         conn.role, conn.room = "host", room
         if old is not None and old is not conn.ws and not old.closed:
             await old.close()
@@ -185,9 +212,15 @@ class Hub:
     async def on_approve(self, conn: Conn, msg: dict) -> None:
         room = self._host_room(conn)
         viewer = room and room.viewers.get(msg.get("peerId"))
-        if viewer:
-            viewer.approved = True
-            await send(viewer.ws, {"type": "approved"})
+        if not viewer or viewer.approved:
+            return
+        # As credenciais TURN só saem daqui depois que o anfitrião aceitou o espectador.
+        rtc = await self.rtc_for(room, viewer.id)
+        if room.viewers.get(viewer.id) is not viewer or self.rooms.get(room.code) is not room:
+            return  # saiu enquanto as credenciais eram geradas
+        viewer.approved = True
+        await send(viewer.ws, {"type": "approved", "rtc": rtc})
+        await send(conn.ws, {"type": "peer-rtc", "peerId": viewer.id, "rtc": rtc})
 
     async def _drop_viewer(self, room: Room, peer_id, notice: str) -> None:
         viewer = room.viewers.pop(peer_id, None)
@@ -291,17 +324,38 @@ class Hub:
 @dataclass
 class State:
     port: int
-    ice_servers: list
+    public_ice: list
+    turn: TurnService
     lan_url: str
+    force_relay: bool = False
     public_url: str | None = None
     tunnel_status: str = "off"  # off | starting | ready | error
+    tunnel_proc: asyncio.subprocess.Process | None = None
+    tasks: set = field(default_factory=set)
+
+
+def is_local_request(request: web.Request) -> bool:
+    """Requisição feita neste PC ou na rede local, sem passar pelo túnel público.
+
+    O cloudflared entrega tudo a partir de 127.0.0.1, então o endereço sozinho
+    não basta: o que denuncia o túnel são os cabeçalhos da Cloudflare.
+    """
+    if any(h in request.headers for h in TUNNEL_HEADERS):
+        return False
+    try:
+        addr = ipaddress.ip_address(request.remote or "")
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback or addr.is_private or addr.is_link_local
 
 
 async def ws_handler(request: web.Request) -> web.WebSocketResponse:
     ws = web.WebSocketResponse(heartbeat=20, max_msg_size=256 * 1024)
     await ws.prepare(request)
     hub: Hub = request.app["hub"]
-    conn = Conn(ws)
+    conn = Conn(ws, local=is_local_request(request))
     try:
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
@@ -321,7 +375,10 @@ async def api_config(request: web.Request) -> web.Response:
     st: State = request.app["state"]
     return web.json_response(
         {
-            "iceServers": st.ice_servers,
+            # Só STUN: as credenciais TURN chegam pela sinalização, a quem foi aceito numa sala.
+            "iceServers": st.public_ice,
+            "turn": {"enabled": st.turn.enabled, "label": st.turn.label or None, "ok": st.turn.ok},
+            "relayOnly": st.force_relay and st.turn.enabled,
             "publicUrl": st.public_url,
             "lanUrl": st.lan_url,
             "tunnel": st.tunnel_status,
@@ -411,6 +468,9 @@ def download_cloudflared() -> Path:
     return dest
 
 
+TUNNEL_READY_FALLBACK = 25  # segundos: libera o link mesmo sem ver o registro no log
+
+
 async def run_tunnel(app: web.Application) -> None:
     st: State = app["state"]
     st.tunnel_status = "starting"
@@ -421,17 +481,32 @@ async def run_tunnel(app: web.Application) -> None:
             str(exe), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{st.port}",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         )
-        app["tunnel_proc"] = proc
+        st.tunnel_proc = proc
         pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
-        assert proc.stdout is not None
-        async for raw in proc.stdout:
-            line = raw.decode(errors="replace")
-            m = pattern.search(line)
-            if m and not st.public_url:
-                st.public_url = m.group(0)
+        found: str | None = None
+        errors_shown = 0
+
+        def publish() -> None:
+            if found and not st.public_url and proc.returncode is None:
+                st.public_url = found
                 st.tunnel_status = "ready"
                 print(f"\n  Link público (internet):  {st.public_url}\n")
-        await proc.wait()
+
+        assert proc.stdout is not None
+        async for raw in proc.stdout:
+            line = raw.decode(errors="replace").strip()
+            m = pattern.search(line)
+            if m and not found:
+                # O endereço sai antes de o túnel conectar; o link só abre depois do registro.
+                found = m.group(0)
+                asyncio.get_running_loop().call_later(TUNNEL_READY_FALLBACK, publish)
+            elif "Registered tunnel connection" in line:
+                publish()
+            elif " ERR " in f" {line} " and errors_shown < 4:
+                errors_shown += 1
+                print(f"  [cloudflared] {line[line.find('ERR'):][:200]}")
+        code = await proc.wait()
+        print(f"\n  [aviso] O túnel público caiu (cloudflared saiu com código {code}).\n  Seguindo só na rede local.\n")
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # sem internet, download bloqueado etc.
@@ -457,37 +532,77 @@ def lan_ip() -> str:
         return "127.0.0.1"
 
 
-def load_ice_servers() -> list:
-    ice = list(DEFAULT_ICE)
-    cfg = ROOT / "config.json"
+@dataclass
+class Settings:
+    public_ice: list
+    turn: TurnService
+    force_relay: bool
+
+
+def load_settings() -> Settings:
+    """Lê o config.json (opcional; JOBI_CONFIG aponta outro arquivo). Veja config.example.json."""
+    data: dict = {}
+    cfg = Path(os.environ.get("JOBI_CONFIG") or ROOT / "config.json")
     if cfg.is_file():
         try:
-            extra = json.loads(cfg.read_text(encoding="utf-8")).get("iceServers", [])
-            if isinstance(extra, list):
-                ice.extend(extra)
-                print(f"  config.json: {len(extra)} servidor(es) ICE/TURN adicionais")
+            data = json.loads(cfg.read_text(encoding="utf-8-sig"))
         except (ValueError, OSError) as exc:
-            print(f"  [aviso] config.json inválido: {exc}")
-    return ice
+            print(f"  [aviso] config.json inválido, ignorado: {exc}")
+        if not isinstance(data, dict):
+            print("  [aviso] config.json deve ser um objeto JSON, ignorado.")
+            data = {}
+
+    # Entradas extras de "iceServers": STUN fica público; TURN com senha vai para o TurnService.
+    public_ice, legacy_turn = list(DEFAULT_ICE), []
+    for entry in normalize_servers(data.get("iceServers")):
+        (legacy_turn if has_turn([entry]) else public_ice).append(entry)
+
+    providers = []
+    try:
+        provider = provider_from_config(data.get("turn"))
+        if provider:
+            providers.append(provider)
+    except TurnConfigError as exc:
+        print(f'  [aviso] config.json, seção "turn": {exc}')
+    if legacy_turn:
+        providers.append(StaticTurn(legacy_turn))
+    return Settings(public_ice, TurnService(providers), bool(data.get("forceRelay")))
+
+
+async def report_turn(st: State) -> None:
+    """Testa as credenciais logo na partida, para o aviso aparecer antes de alguém entrar."""
+    servers = await st.turn.ice_servers("partida")
+    if has_turn(servers):
+        kinds = sorted({
+            "tls" if u.startswith("turns:") else "tcp" if "transport=tcp" in u else "udp"
+            for s in servers for u in s["urls"] if u.startswith(("turn:", "turns:"))
+        })
+        print(f"  TURN pronto ({st.turn.label}): reserva disponível via {', '.join(kinds)}.")
+        print("  Para testar a retransmissão de verdade: server.py --check\n")
 
 
 def build_app(state: State, public: bool) -> web.Application:
     app = web.Application(middlewares=[security_headers])
-    app["hub"] = Hub()
+    app["hub"] = Hub(state.public_ice, state.turn, state.force_relay)
     app["state"] = state
     app.router.add_get("/ws", ws_handler)
     app.router.add_get("/api/config", api_config)
     app.router.add_get("/api/qr", api_qr)
     app.router.add_get("/{path:.*}", static_handler)
 
+    async def close_turn(app: web.Application) -> None:
+        await app["state"].turn.close()
+
+    app.on_cleanup.append(close_turn)
+
     if public:
         async def tunnel_ctx(app: web.Application):
+            st: State = app["state"]
             task = asyncio.create_task(run_tunnel(app))
             yield
             task.cancel()
-            proc = app.get("tunnel_proc")
-            if proc and proc.returncode is None:
-                proc.terminate()
+            if st.tunnel_proc and st.tunnel_proc.returncode is None:
+                st.tunnel_proc.terminate()
 
         app.cleanup_ctx.append(tunnel_ctx)
     return app
@@ -499,22 +614,51 @@ def main() -> None:
     parser.add_argument("--bind", default="0.0.0.0", help="interface de escuta (padrão: todas)")
     parser.add_argument("--public", action="store_true", help="cria um link público via Cloudflare Tunnel")
     parser.add_argument("--no-browser", action="store_true", help="não abrir o navegador")
+    parser.add_argument("--relay", action="store_true", help="forçar todo o vídeo pelo TURN (teste ou esconder o IP)")
+    parser.add_argument("--check", action="store_true", help="diagnosticar a rede (NAT, IPv6, TURN) e sair")
     args = parser.parse_args()
 
+    # Saída redirecionada para arquivo usa a página de código do Windows: sem isto, as molduras quebram.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     logging.basicConfig(level=logging.INFO, format="  %(message)s")
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+
+    settings = load_settings()
+    if args.check:
+        import netcheck
+
+        sys.exit(asyncio.run(netcheck.run(settings.public_ice, settings.turn)))
 
     lan = f"http://{lan_ip()}:{args.port}"
     local = f"http://localhost:{args.port}"
     print("\n  ┌─────────────────────────────────────────────┐")
     print("  │  JoBi Share — compartilhamento de tela      │")
     print("  └─────────────────────────────────────────────┘")
-    state = State(port=args.port, ice_servers=load_ice_servers(), lan_url=lan)
+    state = State(
+        port=args.port, public_ice=settings.public_ice, turn=settings.turn, lan_url=lan,
+        force_relay=settings.force_relay or args.relay,
+    )
     app = build_app(state, args.public)
 
     async def on_startup(_app: web.Application) -> None:
         print(f"  Abra para transmitir:     {local}")
         print(f"  Rede local (celular/PC):  {lan}")
+        if state.turn.enabled:
+            print(f"  TURN (reserva):           {state.turn.label}, verificando…")
+            task = asyncio.create_task(report_turn(state))
+            state.tasks.add(task)
+            task.add_done_callback(state.tasks.discard)
+        else:
+            print("  TURN (reserva):           não configurado. Em redes restritivas (CGNAT, 4G)")
+            print("                            a conexão pode falhar; veja \"TURN\" no README.")
+        if state.force_relay:
+            print("  Modo só-relay:            " + (
+                "todo o vídeo passa pelo TURN." if state.turn.enabled else "ignorado (não há TURN configurado)."
+            ))
         if args.public:
             print("  Gerando link público…")
         print("  Ctrl+C para encerrar.\n")

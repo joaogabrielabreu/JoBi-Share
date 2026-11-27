@@ -1,0 +1,9 @@
+{
+  "turn": {
+    "provider": "cloudflare",
+    "keyId": "COLE_AQUI_O_TURN_TOKEN_ID",
+    "apiToken": "COLE_AQUI_O_API_TOKEN",
+    "ttl": 86400
+  },
+  "forceRelay": false
+}

@@ -6,13 +6,17 @@ import {
 import { Signaling } from './signaling.js';
 import { generateCert, parseFingerprint, commitFor, sasFor, shortFingerprint } from './crypto.js';
 import * as Q from './quality.js';
-import { readReceiverStats } from './stats.js';
+import { readReceiverStats, iceSummary, explainIceFailure } from './stats.js';
 
 const SERVER_ERRORS = {
   ROOM_NOT_FOUND: ['Sala não encontrada', 'Confira o código. A transmissão pode já ter terminado.'],
   HOST_OFFLINE: ['Anfitrião desconectado', 'Quem transmite perdeu a conexão com o servidor. Tente de novo em instantes.'],
   ROOM_FULL: ['Sala cheia', 'Essa transmissão atingiu o limite de espectadores.'],
 };
+
+// Sem nenhum candidato utilizável (ex.: só-relay com o TURN fora do ar) o navegador
+// nunca declara "failed": este prazo garante que o espectador não espere para sempre.
+const CONNECT_TIMEOUT_MS = 45_000;
 
 const BYE_REASONS = {
   ended: ['Transmissão encerrada', 'O anfitrião encerrou a transmissão.', 'info'],
@@ -37,6 +41,8 @@ export class ViewerSession {
     this.viewerOk = false;
     this.hostOk = false;
     this.connected = false;
+    this.everConnected = false;
+    this.rtc = null; // configuração ICE (STUN + TURN) entregue pelo servidor ao ser aceito
     this.flowing = false;
     this.restarts = 0;
     this.ended = false;
@@ -185,7 +191,10 @@ export class ViewerSession {
         this.hostName = m.hostName || 'Anfitrião';
         this.setStatus(`Aguardando ${this.hostName} aceitar`, 'Seu pedido foi enviado. A tela aparece assim que for aceito.');
       })
-      .on('approved', () => this.setStatus('Pedido aceito!', 'Criando uma conexão criptografada direta…'))
+      .on('approved', (m) => {
+        if (m.rtc && Array.isArray(m.rtc.iceServers)) this.rtc = m.rtc;
+        this.setStatus('Pedido aceito!', 'Criando uma conexão criptografada…');
+      })
       .on('rejected', () => this.finish('Pedido recusado', 'O anfitrião não aceitou sua entrada.'))
       .on('kicked', () => this.finish(...BYE_REASONS.removed))
       .on('room-closed', () => {
@@ -236,12 +245,17 @@ export class ViewerSession {
     try {
       cert = await generateCert();
     } catch {}
+    // Rota direta primeiro; o TURN (se houver) entra sozinho quando ela não é possível.
+    const rtc = this.rtc || { iceServers: this.config.iceServers, iceTransportPolicy: 'all', turn: false };
     const pc = new RTCPeerConnection({
-      iceServers: this.config.iceServers,
+      iceServers: rtc.iceServers,
+      iceTransportPolicy: rtc.iceTransportPolicy === 'relay' ? 'relay' : 'all',
       bundlePolicy: 'max-bundle',
       ...(cert ? { certificates: [cert] } : {}),
     });
     this.pc = pc;
+    this.peerStartedAt = performance.now();
+    this.connectDeadline = this.peerStartedAt + CONNECT_TIMEOUT_MS;
     const vt = pc.addTransceiver('video', { direction: 'recvonly' });
     const at = pc.addTransceiver('audio', { direction: 'recvonly' });
     if (codec && codec !== 'auto') Q.preferCodec(vt, codec);
@@ -297,6 +311,7 @@ export class ViewerSession {
     clearTimeout(this.discTimer);
     if (s === 'connected') {
       this.connected = true;
+      this.everConnected = true;
       this.restarts = 0;
     } else if (s === 'failed') {
       this.restartIce();
@@ -308,13 +323,14 @@ export class ViewerSession {
 
   async restartIce() {
     if (this.ended || !this.pc) return;
-    if (this.restarts >= 3 || !this.sig?.connected) {
-      if (this.pc.connectionState === 'failed') {
-        this.finish('Conexão perdida', 'Não foi possível manter a conexão direta com o anfitrião.', 'info', true);
-      }
+    // Sem nunca ter conectado, repetir a mesma busca raramente muda o resultado: uma nova tentativa basta.
+    const maxRestarts = this.everConnected ? 3 : 1;
+    if (this.restarts >= maxRestarts || !this.sig?.connected) {
+      if (this.pc.connectionState === 'failed') this.giveUp();
       return;
     }
     this.restarts++;
+    if (!this.everConnected) this.connectDeadline = performance.now() + CONNECT_TIMEOUT_MS;
     try {
       this.pc.restartIce?.();
       await this.pc.setLocalDescription(await this.pc.createOffer({ iceRestart: true }));
@@ -322,6 +338,20 @@ export class ViewerSession {
     } catch (err) {
       console.warn('ICE restart', err);
     }
+  }
+
+  async giveUp() {
+    if (this.everConnected) {
+      this.finish('Conexão perdida', 'Não foi possível manter a conexão com o anfitrião.', 'info', true);
+      return;
+    }
+    if (this.givingUp) return;
+    this.givingUp = true;
+    const summary = await iceSummary(this.pc);
+    console.info('ICE sem rota', { local: [...summary.local], remote: [...summary.remote], pares: summary.pairs, turn: !!this.rtc?.turn });
+    // Avisa o anfitrião do motivo antes de sair (senão ele só veria "saiu").
+    this.sig?.send({ type: 'signal', data: { kind: 'bye', reason: 'no-route' } });
+    this.finish('Sem rota até o anfitrião', explainIceFailure(summary, !!this.rtc?.turn), 'info', true);
   }
 
   setupDc(dc) {
@@ -439,6 +469,10 @@ export class ViewerSession {
 
   async tick() {
     if (!this.pc || this.ended) return;
+    if (!this.everConnected && this.connectDeadline && performance.now() > this.connectDeadline) {
+      this.giveUp();
+      return;
+    }
     try {
       const s = await readReceiverStats(this.pc, this.stats);
       const prevDecoded = this.stats?.framesDecoded;
@@ -471,8 +505,15 @@ export class ViewerSession {
     const e = this.el;
     const hs = this.hostState;
     let view = null;
-    if (!this.connected || !hs) view = ['spinner', 'Estabelecendo conexão segura…', 'Negociando chaves de criptografia com o anfitrião.'];
-    else if (hs.sourceLost) view = ['monitor', 'Compartilhamento interrompido', `${this.hostName} está escolhendo outra tela.`];
+    if (!this.connected || !hs) {
+      const slow = !this.connected && this.peerStartedAt && performance.now() - this.peerStartedAt > 8000;
+      const text = !slow
+        ? 'Negociando chaves de criptografia com o anfitrião.'
+        : this.rtc?.turn
+          ? 'Testando as rotas possíveis: direta e pelo servidor de retransmissão (TURN)…'
+          : 'Procurando uma rota direta entre as redes de vocês…';
+      view = ['spinner', 'Estabelecendo conexão segura…', text];
+    } else if (hs.sourceLost) view = ['monitor', 'Compartilhamento interrompido', `${this.hostName} está escolhendo outra tela.`];
     else if (!hs.released) view = ['shield', 'Aguardando verificação', `${this.hostName} precisa conferir o código de segurança antes de liberar a tela.`];
     else if (hs.paused) view = ['pause', 'Transmissão pausada', `${this.hostName} pausou a transmissão.`];
     else if (!this.flowing) view = ['spinner', 'Recebendo vídeo…', ''];
