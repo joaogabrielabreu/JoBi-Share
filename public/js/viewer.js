@@ -116,8 +116,8 @@ export class ViewerSession {
     on(e.leaveBtn, 'click', () => this.leave());
     on(e.video, 'dblclick', () => this.toggleFullscreen());
     on(e.video, 'resize', () => this.render());
-    on(document, 'fullscreenchange', () => this.renderControls());
-    on(document, 'webkitfullscreenchange', () => this.renderControls());
+    on(document, 'fullscreenchange', () => this.onFullscreenChange());
+    on(document, 'webkitfullscreenchange', () => this.onFullscreenChange());
     on(e.endedHome, 'click', () => this.onExit());
     on(e.endedRetry, 'click', () => this.onExit({ retry: this.code, name: this.name }));
     on(document, 'keydown', (ev) => {
@@ -440,22 +440,80 @@ export class ViewerSession {
     this.renderControls();
   }
 
+  // Tela cheia "de verdade" (API do navegador) ou, no celular, um modo próprio que
+  // ocupa a tela e gira a exibição para paisagem.
+  isFullscreen() {
+    return !!(document.fullscreenElement || document.webkitFullscreenElement || this.pseudoFs);
+  }
+
   toggleFullscreen() {
-    const w = this.el.watch;
-    const v = this.el.video;
-    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
-    if (fsEl) {
-      (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
+    if (this.isFullscreen()) this.exitFullscreen();
+    else this.enterFullscreen();
+  }
+
+  async enterFullscreen() {
+    // A tela cheia vai no documento, não na .watch (que já cobre a tela com
+    // position: fixed): o navegador força "transform: none" no elemento em tela
+    // cheia, o que impediria girar a exibição.
+    const root = document.documentElement;
+    const canFs = document.fullscreenEnabled || document.webkitFullscreenEnabled;
+    const req = root.requestFullscreen || root.webkitRequestFullscreen;
+    let native = false;
+    if (canFs && req) {
+      // Navegadores embutidos em apps às vezes nunca respondem ao pedido.
+      native = await Promise.race([
+        Promise.resolve(req.call(root, { navigationUI: 'hide' })).then(() => true, () => false),
+        new Promise((r) => setTimeout(() => r(false), 1500)),
+      ]);
+    }
+    if (!isTouch()) {
+      this.renderControls();
       return;
     }
-    const req = w.requestFullscreen || w.webkitRequestFullscreen;
-    if (req) {
-      Promise.resolve(req.call(w, { navigationUI: 'hide' }))
-        .then(() => screen.orientation?.lock?.('landscape').catch(() => {}))
-        .catch(() => {});
-    } else if (v.webkitEnterFullscreen) {
-      v.webkitEnterFullscreen(); // iPhone
+    // Celular: tenta travar a orientação do aparelho (Android, só em tela cheia).
+    // Onde não dá (iPhone/iPad, alguns navegadores, rotação automática travada
+    // pelo sistema em certos aparelhos), a exibição é girada via CSS.
+    this.pseudoFs = !native;
+    this.orientationLocked = false;
+    this.lockFailed = false;
+    if (native) {
+      try {
+        await screen.orientation.lock(this.videoIsPortrait() ? 'portrait' : 'landscape');
+        this.orientationLocked = true;
+      } catch {
+        this.lockFailed = true;
+      }
     }
+    this.renderControls();
+  }
+
+  exitFullscreen() {
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    this.resetOrientation();
+    if (fsEl) (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {});
+    this.renderControls();
+  }
+
+  resetOrientation() {
+    if (this.orientationLocked) {
+      try {
+        screen.orientation.unlock();
+      } catch {}
+    }
+    this.orientationLocked = false;
+    this.lockFailed = false;
+    this.pseudoFs = false;
+  }
+
+  onFullscreenChange() {
+    // Saiu da tela cheia pelo sistema (voltar do Android, Esc): desfaz a rotação.
+    if (!(document.fullscreenElement || document.webkitFullscreenElement)) this.resetOrientation();
+    this.renderControls();
+  }
+
+  videoIsPortrait() {
+    const v = this.el.video;
+    return v.videoWidth > 0 && v.videoHeight > v.videoWidth;
   }
 
   async togglePip() {
@@ -602,7 +660,14 @@ export class ViewerSession {
     e.audioBtn.classList.toggle('dim', !hasAudio);
     e.volume.value = v.muted ? 0 : v.volume;
     e.unmute.hidden = !(this.autoMuted && hasAudio && this.flowing);
-    const fs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    const fs = this.isFullscreen();
+    // Gira por CSS só quando a orientação não pôde ser travada e o vídeo é horizontal.
+    // A regra só vale com o aparelho em retrato (ver app.css), então girar o
+    // celular de verdade também funciona.
+    const nativeFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    const rotate = isTouch() && (this.pseudoFs || (nativeFs && this.lockFailed)) && !this.videoIsPortrait();
+    e.watch.classList.toggle('rotated', rotate);
+    e.watch.classList.toggle('pseudo-fs', !!this.pseudoFs);
     e.fsBtn.innerHTML = icon(fs ? 'minimize' : 'maximize');
     e.fsBtn.title = fs ? 'Sair da tela cheia (F)' : 'Tela cheia (F)';
   }
@@ -619,8 +684,12 @@ export class ViewerSession {
     this.sig?.close();
     this.stream?.getTracks().forEach((t) => t.stop());
     if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+    this.resetOrientation();
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    if (this.el) this.el.video.srcObject = null;
+    if (this.el) {
+      this.el.video.srcObject = null;
+      this.el.watch.classList.remove('rotated', 'pseudo-fs');
+    }
   }
 
   finish(title, text, kind = 'info', retry = false) {

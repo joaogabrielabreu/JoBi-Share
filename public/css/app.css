@@ -504,6 +504,24 @@ select option { background: var(--panel-solid); }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .watch { position: fixed; inset: 0; background: #000; overflow: hidden; }
+
+/* Paisagem no celular em retrato quando não dá para travar a orientação (iPhone,
+   alguns navegadores): gira a exibição 90° no sentido horário, como ao virar o
+   aparelho para a esquerda. Com o aparelho já deitado a regra não se aplica. */
+@media (orientation: portrait) {
+  .watch.rotated {
+    inset: auto; top: 50%; left: 50%;
+    width: 100vh; width: 100dvh;
+    height: 100vw;
+    transform: translate(-50%, -50%) rotate(90deg);
+  }
+  /* Áreas seguras: a borda de cima do aparelho vira a esquerda da imagem, e assim por diante. */
+  .watch.rotated .watch-top, .watch.rotated .watch-controls {
+    left: max(12px, env(safe-area-inset-top)); right: max(12px, env(safe-area-inset-bottom));
+  }
+  .watch.rotated .watch-top { top: max(12px, env(safe-area-inset-right)); }
+  .watch.rotated .watch-controls { bottom: max(12px, env(safe-area-inset-left)); }
+}
 .watch video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
 .watch:not(.has-video) video { opacity: 0; }
 
